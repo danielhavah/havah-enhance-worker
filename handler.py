@@ -5,55 +5,224 @@ This file is the ONLY code baked into the Docker image. It contains no proprieta
 loads the real enhance code + weights from the PRIVATE network volume at runtime, so nothing
 valuable ever lives in a repo or a distributable image.
 
-Job input (paths are RELATIVE to the volume root /runpod-volume):
+TWO TRANSPORTS, one image (2026-07-29):
+  • VOLUME MOUNTED (/runpod-volume exists) → read/write it directly. Zero transfer. Original path.
+  • NO VOLUME (the default now)            → reach the SAME volume over its S3 API.
+
+Why S3 became the default: attaching a RunPod network volume pins the endpoint to that volume's
+single datacenter (EU-RO-1 for havah-vol). That collapsed GPU availability to Low Supply /
+Unavailable on every tier, and jobs sat queued with zero workers. Unattached, the endpoint runs in
+ANY datacenter on High-Supply GPUs. The volume's S3 endpoint and its filesystem mount are the same
+storage — verified coherent both ways: an object PUT via S3 appears instantly on the portal pod's
+mount, and a file written on the mount is readable through S3. So the PORTAL IS UNCHANGED: it
+still preps scenes onto its mounted volume and reads finished PNGs out of out_dir.
+
+Job input (paths are RELATIVE to the volume root — identical under both transports):
     {
-      "scenes_root": "projects/<pid>/scenes/train",   # prepped scenes the portal wrote to the volume
-      "out_dir":     "projects/<pid>/outputs",          # where enhanced PNGs go (portal reads them)
+      "scenes_root": "projects/<cid>/<pid>/scenes/train",  # prepped scenes the portal wrote
+      "out_dir":     "projects/<cid>/<pid>/outputs",        # where enhanced PNGs go
+      "scene_map":   {"scene_00000": "projects/<cid>/<pid>/brackets/<stem>", ...}
+                     # S3 transport only: the REAL prefix of each scene. Required because the
+                     # on-volume scenes/train/<scene> entries are symlinks and S3 listing does not
+                     # follow them (GetObject does; ListObjects doesn't). Absent → list scenes_root.
       "weight":      "<file in weights/>"   (REQUIRED — supplied by the private portal)
       "sr":          "<file in weights/>"   (optional super-resolution model in weights/)
       "sky_mode":    "original"             (optional)
       "sr_strength": 1.0                    (optional)
     }
-Returns: {ok, returncode, outputs:[...], new:[...], log_tail, err_tail}
+Returns: {ok, returncode, transport, outputs:[...], new:[...], log_tail, err_tail}
+
+Endpoint env for the S3 transport:
+    RUNPOD_S3_KEY / RUNPOD_S3_SECRET   (RunPod → Settings → S3 API Keys; set as endpoint secrets)
+    HAVAH_S3_ENDPOINT  default https://s3api-eu-ro-1.runpod.io
+    HAVAH_S3_BUCKET    default rru7ojhsr7   (= the network volume id)
 
 The portal preps scenes (CPU) and submits one job per scene/batch; RunPod runs many workers in
 PARALLEL, which is what gives multi-user / multi-GPU concurrency.
 """
 import os
 import glob
+import time
+import shutil
+import threading
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import runpod
 
+# ── transport A: mounted volume (only when the endpoint actually has one attached) ────────────
 VOL = os.environ.get("HAVAH_VOLUME", "/runpod-volume")
-CODE = f"{VOL}/code"           # infer_scenes.py + model modules (uploaded via runpod_s3.py)
-WEIGHTS = f"{VOL}/weights"     # .pt model + SR .pth (names are NOT hardcoded here — see below)
+VOLUME_MOUNTED = os.path.isdir(VOL)
 
-# NOTE: model filenames are deliberately NOT baked into this public bootstrap. The private portal
-# passes `weight` (and optionally `sr`) with each job, so this image reveals nothing about the model.
+# ── transport B: the same volume over its S3 API (no mount → no datacenter pin) ───────────────
+S3_ENDPOINT = os.environ.get("HAVAH_S3_ENDPOINT", "https://s3api-eu-ro-1.runpod.io")
+S3_BUCKET = os.environ.get("HAVAH_S3_BUCKET", "rru7ojhsr7")
+S3_REGION = os.environ.get("HAVAH_S3_REGION", "EU-RO-1")
+XFER_THREADS = int(os.environ.get("HAVAH_S3_THREADS", "8"))
+
+# Cache root. Survives WARM invocations of the same container, so the code (~3 MB) and weights
+# (~250 MB) are fetched once per COLD START, not once per photo.
+CACHE = os.environ.get("HAVAH_CACHE", "/tmp/havah")
+_CACHE_LOCK = threading.Lock()
+_code_ready = False
+_s3_client = None
 
 
-def handler(job):
-    inp = job.get("input", {}) or {}
-    if not inp.get("scenes_root") or not inp.get("out_dir"):
-        return {"ok": False, "error": "scenes_root and out_dir are required"}
-    if not inp.get("weight"):
-        return {"ok": False, "error": "weight is required (portal supplies the model filename)"}
+def _log(msg):
+    print(f"[worker] {msg}", flush=True)
 
-    scenes_root = os.path.join(VOL, inp["scenes_root"].lstrip("/"))
-    out_dir = os.path.join(VOL, inp["out_dir"].lstrip("/"))
-    os.makedirs(out_dir, exist_ok=True)
-    weight = os.path.join(WEIGHTS, os.path.basename(inp["weight"]))
-    sr = os.path.join(WEIGHTS, os.path.basename(inp["sr"])) if inp.get("sr") else None
 
-    if not os.path.isdir(scenes_root):
-        return {"ok": False, "error": f"scenes_root not found on volume: {scenes_root}"}
-    if not os.path.exists(weight):
-        return {"ok": False, "error": f"weight not found on volume: {weight}"}
+# ── S3 helpers ────────────────────────────────────────────────────────────────────────────────
+# RunPod's S3 gateway rejects head_object / download_file with 403 Forbidden — get_object,
+# list_objects_v2 and upload_fileobj are the supported calls. Don't "simplify" these back to
+# download_file; it will 403 in production.
+def _s3():
+    global _s3_client
+    if _s3_client is None:
+        import boto3
+        from botocore.config import Config
+        key = os.environ.get("RUNPOD_S3_KEY", "").strip()
+        sec = os.environ.get("RUNPOD_S3_SECRET", "").strip()
+        if not (key and sec):
+            raise RuntimeError(
+                "RUNPOD_S3_KEY / RUNPOD_S3_SECRET are not set on this endpoint — with no network "
+                "volume mounted, the worker cannot reach the storage without them.")
+        _s3_client = boto3.client(
+            "s3", endpoint_url=S3_ENDPOINT, aws_access_key_id=key, aws_secret_access_key=sec,
+            region_name=S3_REGION,
+            config=Config(signature_version="s3v4", max_pool_connections=XFER_THREADS * 2,
+                          retries={"max_attempts": 5, "mode": "standard"}))
+    return _s3_client
 
-    # Same invocation the portal uses today (see portal_backend process()).
+
+def _list(prefix):
+    """Every object key under `prefix`, recursive. Directories are not objects here."""
+    keys, token = [], None
+    while True:
+        kw = {"Bucket": S3_BUCKET, "Prefix": prefix}
+        if token:
+            kw["ContinuationToken"] = token
+        r = _s3().list_objects_v2(**kw)
+        for o in r.get("Contents", []):
+            if not o["Key"].endswith("/"):
+                keys.append((o["Key"], o.get("Size", 0)))
+        if not r.get("IsTruncated"):
+            return keys
+        token = r.get("NextContinuationToken")
+
+
+def _get_file(key, dest):
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    body = _s3().get_object(Bucket=S3_BUCKET, Key=key)["Body"]
+    with open(dest, "wb") as f:
+        shutil.copyfileobj(body, f, length=8 * 1024 * 1024)
+    return os.path.getsize(dest)
+
+
+def _pull_tree(prefix, dest_root):
+    """Download everything under `prefix` into dest_root, preserving layout.
+    Returns (file_count, bytes).
+
+    NOTE on symlinks (measured 2026-07-29 against the live gateway): RunPod's S3 view does NOT
+    descend into a symlinked directory when LISTING — the link shows up as one tiny object and
+    listing its prefix returns 0 keys — but GetObject DOES resolve symlinks. The portal archives
+    each prepped scene to brackets/<stem>/ and leaves scenes/train/scene_00000 as a symlink to it,
+    so listing scenes_root alone finds nothing to download. That's why the portal sends an explicit
+    `scene_map` (scene name → real volume prefix); this function is only ever pointed at REAL
+    directories. Keys that turn out to be directories are skipped rather than failing the job."""
+    prefix = prefix.strip("/") + "/"
+    entries = _list(prefix)
+    if not entries:
+        return 0, 0
+
+    def _one(item):
+        key, _size = item
+        try:
+            return _get_file(key, os.path.join(dest_root, key[len(prefix):]))
+        except Exception as exc:
+            if "is a directory" in str(exc):
+                _log(f"skipped {key} (directory/symlink, not an object)")
+                return 0
+            raise
+
+    count = total = 0
+    with ThreadPoolExecutor(max_workers=XFER_THREADS) as ex:
+        for n in ex.map(_one, entries):
+            if n:
+                count += 1
+                total += n
+    return count, total
+
+
+def _pull_scenes(inp, dest_root):
+    """Materialise the run's scenes locally. Prefers the portal's explicit `scene_map`
+    ({"scene_00000": "projects/<cid>/<pid>/brackets/<stem>", ...}) because the on-volume
+    scenes/train/<scene> entries are symlinks that S3 listing can't follow. Falls back to listing
+    scenes_root for older portals / un-archived layouts."""
+    smap = inp.get("scene_map") or {}
+    if smap:
+        count = total = 0
+        for name, prefix in sorted(smap.items()):
+            c, b = _pull_tree(prefix, os.path.join(dest_root, name))
+            if c == 0:
+                raise RuntimeError(f"scene {name}: nothing found under s3://{S3_BUCKET}/{prefix}")
+            count += c
+            total += b
+        return count, total
+    return _pull_tree(inp["scenes_root"], dest_root)
+
+
+def _push_files(paths, out_prefix):
+    """Upload finished PNGs back to out_dir on the volume — where the portal already looks for
+    them, so /status, the progress bar and per-photo credit settlement work unchanged."""
+    out_prefix = out_prefix.strip("/")
+
+    def _one(p):
+        with open(p, "rb") as f:
+            _s3().upload_fileobj(f, S3_BUCKET, f"{out_prefix}/{os.path.basename(p)}")
+        return os.path.basename(p)
+
+    with ThreadPoolExecutor(max_workers=XFER_THREADS) as ex:
+        return sorted(ex.map(_one, paths))
+
+
+# ── code + weights (cached for the life of the container) ─────────────────────────────────────
+def _ensure_code():
+    """Fetch the pipeline modules once per cold start. Deliberately NOT baked into the image —
+    this is the proprietary code, and keeping it on the private volume is the point of the
+    bootstrap."""
+    global _code_ready
+    code_dir = os.path.join(CACHE, "code")
+    with _CACHE_LOCK:
+        if _code_ready and os.path.exists(os.path.join(code_dir, "infer_scenes.py")):
+            return code_dir
+        t = time.time()
+        n, b = _pull_tree("code", code_dir)
+        if not os.path.exists(os.path.join(code_dir, "infer_scenes.py")):
+            raise RuntimeError(
+                f"infer_scenes.py not found under s3://{S3_BUCKET}/code/ ({n} files fetched)")
+        _log(f"code: {n} modules, {b/1e6:.1f} MB in {time.time()-t:.1f}s")
+        _code_ready = True
+        return code_dir
+
+
+def _ensure_weight(name):
+    """Model filenames are supplied per job by the private portal, never hardcoded here."""
+    base = os.path.basename(name)
+    dest = os.path.join(CACHE, "weights", base)
+    with _CACHE_LOCK:
+        if os.path.exists(dest) and os.path.getsize(dest) > 0:
+            return dest
+        t = time.time()
+        n = _get_file(f"weights/{base}", dest)
+        _log(f"weight {base}: {n/1e6:.1f} MB in {time.time()-t:.1f}s")
+        return dest
+
+
+def _build_cmd(code_dir, scenes_root, out_dir, weight, sr, inp):
+    """The SAME invocation the portal uses locally (see portal_backend process())."""
     cmd = [
-        "python", "-u", f"{CODE}/infer_scenes.py",
+        "python", "-u", os.path.join(code_dir, "infer_scenes.py"),
         "--scenes_root", scenes_root, "--out_dir", out_dir,
         "--stage1", weight, "--stage2", weight,
         "--base", "64", "--tile_size", "2048", "--overlap", "512", "--infer_long_edge", "2048",
@@ -61,20 +230,95 @@ def handler(job):
         "--sky_mode", inp.get("sky_mode", "original"), "--bf16",
     ]
     if sr and os.path.exists(sr):
-        cmd += ["--sr_model", sr, "--sr_strength", str(inp.get("sr_strength", 1.0)), "--sr_luma_only", "1"]
+        cmd += ["--sr_model", sr, "--sr_strength", str(inp.get("sr_strength", 1.0)),
+                "--sr_luma_only", "1"]
+    return cmd
 
-    before = set(glob.glob(f"{out_dir}/*.png"))
-    proc = subprocess.run(cmd, cwd=CODE, capture_output=True, text=True)
-    after_all = set(glob.glob(f"{out_dir}/*.png"))
-    return {
-        "ok": proc.returncode == 0,
-        "returncode": proc.returncode,
-        "outputs": sorted(os.path.basename(p) for p in after_all),
-        "new": sorted(os.path.basename(p) for p in (after_all - before)),
-        "log_tail": (proc.stdout or "")[-4000:],
-        "err_tail": (proc.stderr or "")[-4000:],
-    }
+
+def handler(job):
+    t_start = time.time()
+    inp = job.get("input", {}) or {}
+    if not inp.get("scenes_root") or not inp.get("out_dir"):
+        return {"ok": False, "error": "scenes_root and out_dir are required"}
+    if not inp.get("weight"):
+        return {"ok": False, "error": "weight is required (portal supplies the model filename)"}
+
+    # ── Transport A: volume mounted → operate in place, no transfer (original proven path) ────
+    if VOLUME_MOUNTED:
+        code_dir = f"{VOL}/code"
+        scenes_root = os.path.join(VOL, inp["scenes_root"].lstrip("/"))
+        out_dir = os.path.join(VOL, inp["out_dir"].lstrip("/"))
+        os.makedirs(out_dir, exist_ok=True)
+        weight = os.path.join(VOL, "weights", os.path.basename(inp["weight"]))
+        sr = os.path.join(VOL, "weights", os.path.basename(inp["sr"])) if inp.get("sr") else None
+        if not os.path.isdir(scenes_root):
+            return {"ok": False, "error": f"scenes_root not found on volume: {scenes_root}"}
+        if not os.path.exists(weight):
+            return {"ok": False, "error": f"weight not found on volume: {weight}"}
+        before = set(glob.glob(f"{out_dir}/*.png"))
+        proc = subprocess.run(_build_cmd(code_dir, scenes_root, out_dir, weight, sr, inp),
+                              cwd=code_dir, capture_output=True, text=True)
+        after = set(glob.glob(f"{out_dir}/*.png"))
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "transport": "volume",
+            "outputs": sorted(os.path.basename(p) for p in after),
+            "new": sorted(os.path.basename(p) for p in (after - before)),
+            "log_tail": (proc.stdout or "")[-4000:],
+            "err_tail": (proc.stderr or "")[-4000:],
+        }
+
+    # ── Transport B: no volume → pull over S3, run locally, push the results back ─────────────
+    work = os.path.join("/tmp", f"job_{job.get('id') or int(time.time() * 1000)}")
+    scenes_local = os.path.join(work, "scenes")
+    out_local = os.path.join(work, "outputs")
+    try:
+        os.makedirs(out_local, exist_ok=True)
+        code_dir = _ensure_code()
+        weight = _ensure_weight(inp["weight"])
+        sr = _ensure_weight(inp["sr"]) if inp.get("sr") else None
+
+        t = time.time()
+        n_files, n_bytes = _pull_scenes(inp, scenes_local)
+        t_down = time.time() - t
+        if n_files == 0:
+            return {"ok": False, "transport": "s3",
+                    "error": f"no scene files under s3://{S3_BUCKET}/{inp['scenes_root']}"}
+        _log(f"scenes: {n_files} files, {n_bytes/1e6:.1f} MB in {t_down:.1f}s")
+
+        t = time.time()
+        proc = subprocess.run(_build_cmd(code_dir, scenes_local, out_local, weight, sr, inp),
+                              cwd=code_dir, capture_output=True, text=True)
+        t_infer = time.time() - t
+
+        produced = sorted(glob.glob(f"{out_local}/*.png"))
+        t = time.time()
+        uploaded = _push_files(produced, inp["out_dir"]) if produced else []
+        t_up = time.time() - t
+
+        timing = (f"[worker] transfer-in {t_down:.1f}s ({n_bytes/1e6:.0f} MB) | "
+                  f"inference {t_infer:.1f}s | transfer-out {t_up:.1f}s ({len(uploaded)} png) | "
+                  f"total {time.time()-t_start:.1f}s")
+        _log(timing)
+        return {
+            "ok": proc.returncode == 0 and bool(uploaded),
+            "returncode": proc.returncode,
+            "transport": "s3",
+            "outputs": uploaded,
+            "new": uploaded,
+            "log_tail": ((proc.stdout or "") + "\n" + timing)[-4000:],
+            "err_tail": (proc.stderr or "")[-4000:],
+        }
+    except Exception as exc:
+        import traceback
+        return {"ok": False, "transport": "s3", "error": str(exc),
+                "err_tail": traceback.format_exc()[-4000:]}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)       # keep /tmp clean for the next warm job
 
 
 if __name__ == "__main__":
+    _log(f"starting — transport={'volume' if VOLUME_MOUNTED else 's3'} "
+         f"bucket={S3_BUCKET} endpoint={S3_ENDPOINT}")
     runpod.serverless.start({"handler": handler})

@@ -1,6 +1,9 @@
 # HAVAH serverless worker — generic deps only. NO proprietary HAVAH code here.
 # torch / torchvision come from the CUDA 12.8 base image (see Dockerfile) — do NOT reinstall them.
 runpod
+# boto3: fetches code/weights/scenes from the network volume's S3 API when NO volume is mounted
+# (an attached volume pins the endpoint to one datacenter → Low Supply everywhere). See handler.py.
+boto3
 opencv-python-headless
 numpy
 Pillow
