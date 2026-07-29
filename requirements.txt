@@ -1,0 +1,11 @@
+# HAVAH serverless worker — generic deps only. NO proprietary HAVAH code here.
+# torch / torchvision come from the CUDA base image (see Dockerfile) — do NOT reinstall them.
+runpod
+opencv-python-headless
+numpy
+Pillow
+rawpy
+exifread
+lensfunpy
+spandrel
+spandrel-extra-arches
