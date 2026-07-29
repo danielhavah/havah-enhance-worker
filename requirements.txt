@@ -1,5 +1,5 @@
 # HAVAH serverless worker — generic deps only. NO proprietary HAVAH code here.
-# torch / torchvision come from the CUDA base image (see Dockerfile) — do NOT reinstall them.
+# torch / torchvision come from the CUDA 12.8 base image (see Dockerfile) — do NOT reinstall them.
 runpod
 opencv-python-headless
 numpy
@@ -9,3 +9,8 @@ exifread
 lensfunpy
 spandrel
 spandrel-extra-arches
+# SegFormer sky-structure veto (sky_segment.py). Without these it falls back to a heuristic matte.
+transformers
+timm==1.0.20
+safetensors
+huggingface_hub
