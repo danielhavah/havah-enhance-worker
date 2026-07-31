@@ -219,6 +219,27 @@ def _ensure_weight(name):
         return dest
 
 
+def _gpu_probe():
+    """(name, used_MB) for this worker's GPU, or (None, 0). Sampled during inference to get a peak.
+
+    The endpoint currently offers only 96/80/32 GB PRO cards ($3.49-$4.55/hr) and one worker sat
+    THROTTLED because none were free. Knowing the real high-water mark is what lets cheaper, more
+    plentiful tiers be enabled — so the worker reports it instead of leaving it to guesswork."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used",
+                            "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10)
+        name, used = r.stdout.strip().splitlines()[0].split(",")
+        return name.strip(), int(used)
+    except Exception:
+        return None, 0
+
+
+def _gpu_info(peak_mb):
+    name, _ = _gpu_probe()
+    return f"gpu {name or '?'} peak {peak_mb/1024:.1f} GiB" if peak_mb else f"gpu {name or '?'}"
+
+
 def _build_cmd(code_dir, scenes_root, out_dir, weight, sr, inp):
     """The SAME invocation the portal uses locally (see portal_backend process())."""
     cmd = [
@@ -288,8 +309,14 @@ def handler(job):
         _log(f"scenes: {n_files} files, {n_bytes/1e6:.1f} MB in {t_down:.1f}s")
 
         t = time.time()
-        proc = subprocess.run(_build_cmd(code_dir, scenes_local, out_local, weight, sr, inp),
-                              cwd=code_dir, capture_output=True, text=True)
+        peak_vram = 0
+        proc = subprocess.Popen(_build_cmd(code_dir, scenes_local, out_local, weight, sr, inp),
+                                cwd=code_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True)
+        while proc.poll() is None:            # sample VRAM while it runs to get a real high-water
+            time.sleep(2)
+            peak_vram = max(peak_vram, _gpu_probe()[1])
+        out, err = proc.communicate()
         t_infer = time.time() - t
 
         produced = sorted(glob.glob(f"{out_local}/*.png"))
@@ -297,9 +324,11 @@ def handler(job):
         uploaded = _push_files(produced, inp["out_dir"]) if produced else []
         t_up = time.time() - t
 
-        timing = (f"[worker] transfer-in {t_down:.1f}s ({n_bytes/1e6:.0f} MB) | "
-                  f"inference {t_infer:.1f}s | transfer-out {t_up:.1f}s ({len(uploaded)} png) | "
-                  f"total {time.time()-t_start:.1f}s")
+        n_sc = len(inp.get("scene_map") or {}) or 1
+        timing = (f"[worker] {n_sc} scene(s) | transfer-in {t_down:.1f}s ({n_bytes/1e6:.0f} MB) | "
+                  f"inference {t_infer:.1f}s ({t_infer/max(1, n_sc):.1f}s/scene) | "
+                  f"transfer-out {t_up:.1f}s ({len(uploaded)} png) | "
+                  f"total {time.time()-t_start:.1f}s | {_gpu_info(peak_vram)}")
         _log(timing)
         return {
             "ok": proc.returncode == 0 and bool(uploaded),
@@ -307,8 +336,10 @@ def handler(job):
             "transport": "s3",
             "outputs": uploaded,
             "new": uploaded,
-            "log_tail": ((proc.stdout or "") + "\n" + timing)[-4000:],
-            "err_tail": (proc.stderr or "")[-4000:],
+            "scenes": n_sc,
+            "peak_vram_mb": peak_vram,
+            "log_tail": ((out or "") + "\n" + timing)[-4000:],
+            "err_tail": (err or "")[-4000:],
         }
     except Exception as exc:
         import traceback

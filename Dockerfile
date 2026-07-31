@@ -17,6 +17,16 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# ── Pre-bake the SegFormer sky-matte model ────────────────────────────────────────────────────
+# sky_segment.py calls from_pretrained() at first use, and handler.py spawns a FRESH python per
+# job, so this was paid once per photo — and on a cold container it is a network fetch inside the
+# request path, which also makes the sky matte depend on HuggingFace being reachable.
+ENV HF_HOME=/opt/hf HF_HUB_OFFLINE=0
+RUN python -c "from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor; \
+    m='nvidia/segformer-b0-finetuned-ade-512-512'; \
+    SegformerImageProcessor.from_pretrained(m); SegformerForSemanticSegmentation.from_pretrained(m)" \
+    && du -sh /opt/hf
+
 COPY handler.py .
 
 # RunPod Serverless entrypoint (runpod.serverless.start blocks and polls for jobs).
