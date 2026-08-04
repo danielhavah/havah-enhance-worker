@@ -41,6 +41,8 @@ The portal preps scenes (CPU) and submits one job per scene/batch; RunPod runs m
 PARALLEL, which is what gives multi-user / multi-GPU concurrency.
 """
 import os
+import sys
+import json
 import glob
 import time
 import shutil
@@ -256,6 +258,114 @@ def _build_cmd(code_dir, scenes_root, out_dir, weight, sr, inp):
     return cmd
 
 
+def _sky_scene_index(scenes_local):
+    """stem -> (mid.tif, dark.tif, iso) over the scenes this worker already downloaded.
+
+    Mirrors portal_backend._scene_index(): the output PNG is named after the scene's
+    `mid_source_name`, and the sky matte is keyed from the MID bracket plus the DARKEST one
+    (u2, falling back to u1) — at -2EV the sky is the only bright content, which is what keeps the
+    matte off white siding."""
+    idx = {}
+    try:
+        names = sorted(os.listdir(scenes_local))
+    except Exception:
+        return idx
+    for name in names:
+        d = os.path.join(scenes_local, name)
+        mf = os.path.join(d, "manifest.json")
+        if not os.path.isfile(mf):
+            continue
+        try:
+            with open(mf) as fh:
+                m = json.load(fh)
+        except Exception:
+            continue
+        stem = os.path.splitext(os.path.basename(m.get("mid_source_name") or ""))[0]
+        if not stem or stem in idx:
+            continue
+        isos = [fr.get("iso") for fr in (m.get("frames") or []) if fr.get("iso")]
+        iso = float(isos[len(isos) // 2]) if isos else None
+        mid = os.path.join(d, "inputs", "mid.tif")
+        dark = next((c for c in (os.path.join(d, "inputs", "u2.tif"),
+                                 os.path.join(d, "inputs", "u1.tif")) if os.path.isfile(c)), None)
+        idx[stem] = (mid if os.path.isfile(mid) else None, dark, iso)
+    return idx
+
+
+def _build_sky_mattes(code_dir, scenes_local, out_local, produced, out_dir):
+    """Build the transparent-sky matte for every photo this job just produced, and upload it to
+    outputs/.skycache/ — exactly what the portal's _pregen_sky() writes, so the portal and the
+    editor need no changes and simply find it already there.
+
+    WHY HERE: the portal ran SegFormer on its own 2 vCPUs, ~71s per 20 photos, on the same box
+    serving requests — it was a prime suspect in the 2026-08-04 OOM kill. This worker already has
+    the GPU, the pre-baked SegFormer weights, AND the mid/u2 TIFs downloaded for the inference, so
+    the matte costs almost nothing extra and needs no second transfer.
+
+    Never fails the job: an enhance that delivered photos is a success even if a matte could not
+    be built. The portal still generates lazily for anything missing. (Daniel, 2026-08-04)"""
+    import numpy as np
+    import cv2
+    if code_dir not in sys.path:
+        sys.path.insert(0, code_dir)
+    from sky_enhance import sky_alpha, _local_sky_color
+
+    def _tif01(path):
+        img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+        if img is None:
+            return None
+        img = img.astype(np.float32) / (65535.0 if img.dtype == np.uint16 else 255.0)
+        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+    idx = _sky_scene_index(scenes_local)
+    cache_dir = os.path.join(out_local, ".skycache")
+    os.makedirs(cache_dir, exist_ok=True)
+    made = none = 0
+    files = []
+    t0 = time.time()
+    for p in produced:
+        stem = os.path.splitext(os.path.basename(p))[0]
+        mid_p, dark_p, iso = idx.get(stem, (None, None, None))
+        if not mid_p:
+            continue                                   # no brackets for this shot — leave it lazy
+        try:
+            bgr = cv2.imread(p, cv2.IMREAD_COLOR)
+            if bgr is None:
+                continue
+            out01 = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+            mid01 = _tif01(mid_p)
+            if mid01 is None:
+                continue
+            dark01 = _tif01(dark_p) if dark_p else None
+            m, _horizon, reason = sky_alpha(out01, mid01, iso=iso, dark01=dark01,
+                                            min_sky_l=55.0, semantic=True)
+            if m is None:
+                f = os.path.join(cache_dir, stem + "__fg.none")
+                with open(f, "w") as fh:
+                    fh.write("No sky found here - " + (reason or "interior"))
+                files.append(f); none += 1
+                continue
+            # Bake spill removal into the foreground colours so straight-alpha source-over in the
+            # browser reproduces the server-side unmix exactly (see portal _pregen_sky).
+            oldsky = _local_sky_color(out01, m)
+            fg_rgb = np.clip(out01 + (4.0 * m * m)[:, :, None] * (out01 - oldsky), 0.0, 1.0)
+            rgba = np.dstack([(fg_rgb * 255).round().astype(np.uint8),
+                              ((1.0 - m) * 255).round().astype(np.uint8)])
+            bgra = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA)
+            fpng = os.path.join(cache_dir, stem + "__fg.png")
+            fwebp = os.path.join(cache_dir, stem + "__fg_webpq.webp")
+            cv2.imwrite(fpng, bgra)                                          # master
+            cv2.imwrite(fwebp, bgra, [cv2.IMWRITE_WEBP_QUALITY, 95])         # what the client asks for
+            files += [fpng, fwebp]; made += 1
+        except Exception as exc:
+            _log(f"sky matte {stem}: {exc}")
+    if files:
+        _push_files(files, out_dir.strip("/") + "/.skycache")
+    _log(f"sky mattes: {made} built, {none} without sky, of {len(produced)} photo(s) "
+         f"in {time.time()-t0:.1f}s")
+    return made
+
+
 def handler(job):
     t_start = time.time()
     inp = job.get("input", {}) or {}
@@ -324,6 +434,15 @@ def handler(job):
         uploaded = _push_files(produced, inp["out_dir"]) if produced else []
         t_up = time.time() - t
 
+        # Mattes AFTER the photos are safely uploaded, so a failure here can never cost a delivery.
+        sky_made = 0
+        if produced and int(inp.get("sky_matte", 1)):
+            try:
+                sky_made = _build_sky_mattes(code_dir, scenes_local, out_local, produced,
+                                             inp["out_dir"])
+            except Exception as exc:
+                _log(f"sky mattes skipped: {exc}")
+
         n_sc = len(inp.get("scene_map") or {}) or 1
         timing = (f"[worker] {n_sc} scene(s) | transfer-in {t_down:.1f}s ({n_bytes/1e6:.0f} MB) | "
                   f"inference {t_infer:.1f}s ({t_infer/max(1, n_sc):.1f}s/scene) | "
@@ -337,6 +456,7 @@ def handler(job):
             "outputs": uploaded,
             "new": uploaded,
             "scenes": n_sc,
+            "sky_mattes": sky_made,
             "peak_vram_mb": peak_vram,
             "log_tail": ((out or "") + "\n" + timing)[-4000:],
             "err_tail": (err or "")[-4000:],
